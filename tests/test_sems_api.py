@@ -364,6 +364,86 @@ class TestFlattenInverter:
         assert "model_type" not in flat
         assert "safety_version" not in flat
 
+    def test_offline_cumulative_counters_drop_zero(self):
+        """Offline inverters can return "0" / "" / 0 for cumulative
+        counters. Drop the field so the energy sensor reports unavailable
+        instead of fabricating a meter reset."""
+        flat = _flatten_inverter(
+            sn=MOCK_INVERTER_SN,
+            station={"id": MOCK_STATION_ID, "name": "Test", "installedPower": 10},
+            status=0,
+            telecounting_groups=[
+                {
+                    "code": "telecounting_real",
+                    "factors": [
+                        {"code": "proPvStatsTotal", "data": "0", "unit": "kWh"},
+                        {"code": "proPvStatsToday", "data": "", "unit": "kWh"},
+                        {"code": "proPvStatsMonth", "data": 0, "unit": "kWh"},
+                    ],
+                }
+            ],
+            telemetry_groups=[
+                {
+                    "code": "running",
+                    "factors": [{"code": "hTotal", "data": "0", "unit": "h"}],
+                }
+            ],
+        )
+        assert "etotal" not in flat
+        assert "eday" not in flat
+        assert "thismonthetotle" not in flat
+        assert "hour_total" not in flat
+
+    def test_online_cumulative_counters_keep_zero(self):
+        """A running inverter with a legitimate zero total (e.g. brand-new
+        install) must publish 0 — only offline zeros are suspect."""
+        flat = _flatten_inverter(
+            sn=MOCK_INVERTER_SN,
+            station={"id": MOCK_STATION_ID, "name": "Test", "installedPower": 10},
+            status=5,
+            telecounting_groups=[
+                {
+                    "code": "telecounting_real",
+                    "factors": [
+                        {"code": "proPvStatsTotal", "data": "0", "unit": "kWh"},
+                        {"code": "proPvStatsToday", "data": "0", "unit": "kWh"},
+                    ],
+                }
+            ],
+            telemetry_groups=[],
+        )
+        assert flat["etotal"] == "0"
+        assert flat["eday"] == "0"
+
+    def test_offline_cumulative_counters_keep_nonzero(self):
+        """Offline inverters still expose a real total — only the zero
+        value is suspect, anything else must pass through."""
+        flat = _flatten_inverter(
+            sn=MOCK_INVERTER_SN,
+            station={"id": MOCK_STATION_ID, "name": "Test", "installedPower": 10},
+            status=0,
+            telecounting_groups=[
+                {
+                    "code": "telecounting_real",
+                    "factors": [
+                        {"code": "proPvStatsTotal", "data": "18462.5", "unit": "kWh"},
+                        {"code": "proPvStatsToday", "data": "0.4", "unit": "kWh"},
+                        {"code": "proPvStatsMonth", "data": "412.8", "unit": "kWh"},
+                    ],
+                }
+            ],
+            telemetry_groups=[
+                {
+                    "code": "running",
+                    "factors": [{"code": "hTotal", "data": "3812", "unit": "h"}],
+                }
+            ],
+        )
+        assert flat["etotal"] == "18462.5"
+        assert flat["eday"] == "0.4"
+        assert flat["thismonthetotle"] == "412.8"
+        assert flat["hour_total"] == "3812"
+
 
 class TestSemsApiUnit:
     """Request-level unit tests."""

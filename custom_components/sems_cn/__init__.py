@@ -320,6 +320,29 @@ def _flatten_inverter(
             return "0"
         return value
 
+    def zero_when_offline(value: Any) -> Any:
+        """Treat present-but-empty cumulative counters as missing while the
+        inverter is offline.
+
+        When the inverter is offline the plant API sometimes returns "0" or
+        empty strings for cumulative counters like proPvStatsTotal. For
+        total_increasing energy sensors this would otherwise be reported as
+        0, which Home Assistant's Energy dashboard interprets as a meter
+        reset and inflates the previous total as a one-off generation spike.
+
+        Normalize such offline zeros to None so sensors report unavailable
+        instead. Counters for an inverter that is running (or whose status
+        is unknown) pass through unchanged, so a brand-new install with a
+        legitimate etotal of 0 still publishes 0.
+        """
+        if value is _MISSING:
+            return value
+        if status != 0:
+            return value
+        if value is None or value == "" or value == "0" or value == 0:
+            return None
+        return value
+
     def kw_to_w(value: Any) -> Any:
         """Convert a kW / kVar value to W / var so the legacy sensor
         (whose native_unit_of_measurement is WATT / VAR) reads the same
@@ -351,10 +374,10 @@ def _flatten_inverter(
         "status": num(status),
         # telecounting (power & history)
         "capacity": num(tc.get("ratedPower")),
-        "eday": num(tc.get("proPvStatsToday")),
-        "etotal": num(tc.get("proPvStatsTotal")),
-        "hour_total": num(tl.get("hTotal")),
-        "thismonthetotle": num(tc.get("proPvStatsMonth")),
+        "eday": zero_when_offline(num(tc.get("proPvStatsToday"))),
+        "etotal": zero_when_offline(num(tc.get("proPvStatsTotal"))),
+        "hour_total": zero_when_offline(num(tl.get("hTotal"))),
+        "thismonthetotle": zero_when_offline(num(tc.get("proPvStatsMonth"))),
         # telemetry (live operating data) — kW / kVar factors converted to W / var
         "pac": kw_to_w(
             first_non_empty_factor(factor_value(tl, "pAc"), factor_value(tc, "pAc"))
