@@ -1,3 +1,21 @@
+## [2.1.2] - 2026-12-29
+
+### Fixed
+
+- **Transient zero cumulative counters on online inverters.** The SEMS+
+  telecounting endpoint occasionally returns `0` for
+  `proPvStatsTotal` (`etotal`), `proPvStatsToday` (`eday`),
+  `proPvStatsMonth` (`thismonthetotle`), and `hTotal` (`hour_total`)
+  while the inverter status still reports online/running, so the v2.1.1
+  offline-only normalization did not catch it. `total_increasing`
+  sensors treated the drop as a meter reset and added the previous total
+  to long-term statistics a second time. The coordinator now holds the
+  last positive value for each counter when a zero arrives; `eday` and
+  `thismonthetotle` reset normally when the local day or month rolls
+  over.
+
+[2.1.2]: https://github.com/rainbowghost/goodwe-sems-cn-home-assistant/releases/tag/v2.1.2
+
 ## [2.1.0] - 2026-06-11
 
 ### Fixed

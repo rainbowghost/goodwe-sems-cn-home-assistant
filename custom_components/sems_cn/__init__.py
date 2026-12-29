@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import date, timedelta
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
@@ -12,6 +13,7 @@ from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.util import dt as dt_util
 
 from .const import (
     CONF_SCAN_INTERVAL,
@@ -90,6 +92,87 @@ async def async_unload_entry(hass: HomeAssistant, entry: SemsConfigEntry) -> boo
 
 
 # ---------------------------------------------------------------------------
+# Cumulative counter zero guard
+# ---------------------------------------------------------------------------
+
+
+def _parse_number(value: Any) -> Decimal | None:
+    """Parse a numeric API value; return None for empty/unparsable values."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = Decimal(str(value).strip())
+    except (InvalidOperation, ValueError):
+        return None
+    return parsed if parsed.is_finite() else None
+
+
+@dataclass(slots=True)
+class _CounterZeroGuard:
+    """Last known-good value for one cumulative counter."""
+
+    name: str
+    value: Any = None
+    period: Any = None
+    holding: bool = False
+
+    def apply(self, sn: str, flat: dict[str, Any], period: Any = None) -> None:
+        """Replace a transient zero with the last known-good value."""
+        if period is not None and self.period != period:
+            self.period = period
+            self.value = None
+            self.holding = False
+
+        current = flat.get(self.name)
+        parsed = _parse_number(current)
+        if parsed is None:
+            # Absent, empty, or unparsable: never overwrite the cached value.
+            return
+        if parsed == 0:
+            if self.value is None:
+                return
+            if not self.holding:
+                self.holding = True
+                _LOGGER.warning(
+                    "Ignoring transient zero %s for inverter %s; keeping %s",
+                    self.name,
+                    sn,
+                    self.value,
+                )
+            flat[self.name] = self.value
+            return
+
+        self.holding = False
+        self.value = current
+
+
+class _EnergyZeroGuard:
+    """Zero guards for the cumulative counters of one inverter."""
+
+    def __init__(self) -> None:
+        self.etotal = _CounterZeroGuard("etotal")
+        self.eday = _CounterZeroGuard("eday")
+        self.month_total = _CounterZeroGuard("thismonthetotle")
+        self.hour_total = _CounterZeroGuard("hour_total")
+
+    def apply(self, sn: str, flat: dict[str, Any], today: date) -> None:
+        """Guard every cumulative counter in a flattened inverter dict.
+
+        SEMS+ occasionally reports ``0`` for cumulative counters even while
+        the inverter status is online/running. Because the energy and hour
+        sensors use ``total_increasing``, Home Assistant interprets that drop
+        as a meter reset and adds the previous total to long-term statistics
+        a second time. Hold the last positive value instead. ``eday`` and
+        ``thismonthetotle`` legitimately reset to ``0`` when the local day or
+        month rolls over, so their guards are scoped to that period.
+        """
+        self.etotal.apply(sn, flat)
+        self.hour_total.apply(sn, flat)
+        self.eday.apply(sn, flat, today)
+        self.month_total.apply(sn, flat, (today.year, today.month))
+
+
+# ---------------------------------------------------------------------------
 # Coordinator
 # ---------------------------------------------------------------------------
 
@@ -100,6 +183,7 @@ class SemsDataUpdateCoordinator(DataUpdateCoordinator[SemsData]):
     def __init__(self, hass: HomeAssistant, api: SemsApi, entry: ConfigEntry) -> None:
         self.api = api
         self.station_id = entry.data.get(CONF_STATION_ID)
+        self._energy_guards: dict[str, _EnergyZeroGuard] = {}
         update_interval = timedelta(
             seconds=entry.data.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
         )
@@ -158,6 +242,7 @@ class SemsDataUpdateCoordinator(DataUpdateCoordinator[SemsData]):
         raw_telecounting: dict[str, list[dict[str, Any]]] = {}
         raw_telemetry: dict[str, list[dict[str, Any]]] = {}
         raw_all_status: dict[str, list[dict[str, Any]]] = {}
+        today = dt_util.now().date()
         for station in stations:
             station_id = station.get("id")
             if not isinstance(station_id, str):
@@ -218,6 +303,8 @@ class SemsDataUpdateCoordinator(DataUpdateCoordinator[SemsData]):
                     telemetry_groups=telemetry,
                     information_factors=information,
                 )
+                guard = self._energy_guards.setdefault(sn, _EnergyZeroGuard())
+                guard.apply(sn, flat, today)
                 inverters[sn] = flat
                 raw_telecounting[sn] = telecounting
                 raw_telemetry[sn] = telemetry

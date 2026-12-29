@@ -9,13 +9,14 @@ shapes documented at ``E:/Code/sems-plus-api.md``.
 
 import asyncio
 import json
+from datetime import date
 from unittest.mock import Mock, patch
 
 import pytest
 import requests
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 
-from custom_components.sems_cn import _flatten_inverter
+from custom_components.sems_cn import _EnergyZeroGuard, _flatten_inverter
 from custom_components.sems_cn.config_flow import validate_input
 from custom_components.sems_cn.const import CONF_STATION_ID
 from custom_components.sems_cn.sems_api import (
@@ -443,6 +444,95 @@ class TestFlattenInverter:
         assert flat["eday"] == "0.4"
         assert flat["thismonthetotle"] == "412.8"
         assert flat["hour_total"] == "3812"
+
+
+class TestEnergyZeroGuard:
+    """Transient-zero protection for cumulative counters."""
+
+    def test_zero_is_held_for_all_cumulative_counters(self):
+        guard = _EnergyZeroGuard()
+        today = date(2026, 12, 29)
+        flat = {
+            "etotal": "17777.2",
+            "eday": "27.7",
+            "thismonthetotle": "512.4",
+            "hour_total": "7471",
+        }
+        guard.apply(MOCK_INVERTER_SN, flat, today)
+
+        flat = {
+            "etotal": "0",
+            "eday": "0.00",
+            "thismonthetotle": 0,
+            "hour_total": "",
+        }
+        guard.apply(MOCK_INVERTER_SN, flat, today)
+
+        assert flat["etotal"] == "17777.2"
+        assert flat["eday"] == "27.7"
+        assert flat["thismonthetotle"] == "512.4"
+        # Empty values are left untouched and do not clobber the cache.
+        assert flat["hour_total"] == ""
+        assert guard.etotal.holding is True
+        assert guard.eday.holding is True
+        assert guard.month_total.holding is True
+        assert guard.hour_total.value == "7471"
+
+        flat = {
+            "etotal": "17788.1",
+            "eday": "38.6",
+            "thismonthetotle": "523.0",
+            "hour_total": "7472",
+        }
+        guard.apply(MOCK_INVERTER_SN, flat, today)
+        assert flat["etotal"] == "17788.1"
+        assert flat["eday"] == "38.6"
+        assert flat["thismonthetotle"] == "523.0"
+        assert flat["hour_total"] == "7472"
+        assert guard.etotal.holding is False
+        assert guard.eday.holding is False
+
+    def test_zero_is_accepted_before_first_positive_reading(self):
+        guard = _EnergyZeroGuard()
+        flat = {"etotal": "0", "hour_total": "0"}
+        guard.apply(MOCK_INVERTER_SN, flat, date(2026, 12, 29))
+        assert flat["etotal"] == "0"
+        assert flat["hour_total"] == "0"
+
+    def test_eday_resets_on_new_day_and_guards_afterwards(self):
+        guard = _EnergyZeroGuard()
+        yesterday = date(2026, 12, 29)
+        today = date(2026, 12, 30)
+
+        flat = {"eday": "27.7", "etotal": "17777.2"}
+        guard.apply(MOCK_INVERTER_SN, flat, yesterday)
+
+        flat = {"eday": "0", "etotal": "17777.2"}
+        guard.apply(MOCK_INVERTER_SN, flat, today)
+        assert flat["eday"] == "0"
+        assert guard.eday.holding is False
+
+        flat = {"eday": "0.4", "etotal": "17777.6"}
+        guard.apply(MOCK_INVERTER_SN, flat, today)
+        assert flat["eday"] == "0.4"
+
+        flat = {"eday": "0", "etotal": "17777.6"}
+        guard.apply(MOCK_INVERTER_SN, flat, today)
+        assert flat["eday"] == "0.4"
+
+    def test_month_total_resets_on_new_month(self):
+        guard = _EnergyZeroGuard()
+        flat = {"thismonthetotle": "512.4"}
+        guard.apply(MOCK_INVERTER_SN, flat, date(2026, 12, 31))
+
+        flat = {"thismonthetotle": "0"}
+        guard.apply(MOCK_INVERTER_SN, flat, date(2026, 12, 31))
+        assert flat["thismonthetotle"] == "512.4"
+
+        flat = {"thismonthetotle": "0"}
+        guard.apply(MOCK_INVERTER_SN, flat, date(2027, 1, 1))
+        assert flat["thismonthetotle"] == "0"
+        assert guard.month_total.holding is False
 
 
 class TestSemsApiUnit:
